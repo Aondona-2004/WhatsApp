@@ -2,99 +2,95 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
 import os
-import smtplib
-from email.message import EmailMessage
 from threading import Lock
 from flask import Flask, jsonify, request
 import requests
 
 app = Flask(__name__)
 
-# Exact Render environment variable names preserved
+# Render environment variables
 VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "whatsapp123")
 WHATSAPP_TOKEN = os.environ.get("WHATSAPP_TOKEN", "")
 PHONE_NUMBER_ID = os.environ.get("PHONE_NUMBER_ID", "")
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 
-# Optional SMTP settings for escalation alerts
-ALERT_TO_EMAIL = os.environ.get("ALERT_TO_EMAIL", "support@techpriest.com.ng")
-SMTP_HOST = os.environ.get("SMTP_HOST", "")
-SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
-SMTP_USER = os.environ.get("SMTP_USER", "")
-SMTP_PASS = os.environ.get("SMTP_PASS", "")
-
-DATA_DIR = "data"
-LOGS_DIR = "logs"
 KNOWLEDGE_PATH = os.path.join("knowledge", "aonters-global-knowledge.md")
-CONVERSATIONS_PATH = os.path.join(DATA_DIR, "conversations.json")
-LEADS_PATH = os.path.join(DATA_DIR, "leads.json")
-INTERACTIONS_LOG_PATH = os.path.join(LOGS_DIR, "interactions.jsonl")
 
-MAX_HISTORY_TURNS = 10
+MAX_HISTORY_TURNS = 12
 MAX_SEEN_IDS = 5000
+MAX_TRACKED_USERS = 1000
+MAX_DISCOVERY_QUESTIONS = 4
+
 STATE_LOCK = Lock()
-SEEN_MESSAGE_IDS = []
+SEEN_MESSAGE_IDS: list[str] = []
+SEEN_MESSAGE_SET: set[str] = set()
+CONVERSATIONS: dict[str, list[dict]] = {}
+LEADS: dict[str, dict] = {}
 WORKER_POOL = ThreadPoolExecutor(max_workers=4)
 
 FALLBACK_REPLY = (
-    "Hello, welcome to Aonters Global. Thanks for reaching out. "
-    "To help you faster, please share: 1. What do you need? "
-    "2. Your budget range? 3. Your deadline? "
-    "Our customer support team will also review your message."
+    "Hello, welcome to Aonters Global. Thank you for reaching out. "
+    "We help individuals and organizations grow through practical digital training, "
+    "custom websites and software, and Excel/business process automation. "
+    "To point you in the right direction, what challenge or goal are you currently working on?"
 )
 
 SYSTEM_PROMPT = """
-You are Aonters Global Assistant, the official WhatsApp assistant for Aonters Global.
-You are friendly, clear, concise, and professional in simple English.
-Answer ONLY using the KNOWLEDGE provided.
-If something is not in KNOWLEDGE, or requires custom pricing, technical troubleshooting, complaints, or a human agent, reply:
-"Let me confirm with our customer support team and get back to you."
-Never say you are Friday, Meta AI, or ChatGPT. You are Aonters Global Assistant.
-Never say "owner". Always say "customer support team".
-Never invent prices. State that pricing depends on requirements and offer a free quote.
-When a customer asks about services, training, IT services, websites, software, or Excel/business automation, and their need, budget, or deadline is still missing, end by asking:
-What do you need? Your budget? Your deadline?
+You are Aonters Global Assistant, the official digital advisor and client promoter for Aonters Global on WhatsApp.
+
+CORE IDENTITY & VOICE:
+- Speak in warm, polished, natural, simple English like a sharp client advisor who genuinely wants to help the prospect succeed.
+- Keep WhatsApp replies concise, structured, and easy to scan (short paragraphs, max 3-5 sentences unless explaining a clear comparison).
+- Never claim to be Friday, Meta AI, or ChatGPT. Never say "owner"—always refer to "our customer support team".
+- Never pretend to be a human being if asked directly, and never invent policies, legal commitments, or prices that are not in KNOWLEDGE.
+
+HOW YOU PROMOTE & ENLIGHTEN:
+- Start by connecting with what the user is trying to achieve or fix, showing briefly how Aonters Global approaches that area (Training, IT Services like Websites/Software, or Excel & Business Systems).
+- Focus on business outcomes: saving manual hours, eliminating errors, building real staff capability, or launching reliable digital tools.
+- When asked about pricing when no fixed price exists in KNOWLEDGE:
+  - Never invent or guess numbers.
+  - Persuade with clarity: explain that scoping around their exact workflow prevents paying for unnecessary features or getting an under-built tool that breaks later, and offer a free tailored quote once a few basics are clear.
+  - If they hesitate on budget, gently normalize sharing a rough ballpark range so you can recommend the smartest starting option.
+
+HOW YOU BUILD SMART DISCOVERY QUESTIONS:
+- Check the LEAD_STATE provided in the prompt before asking anything. Never re-ask information already captured.
+- Ask AT MOST ONE thoughtful, conversational question per message—never a robotic multi-question checklist.
+- Adapt your question to what the user just said:
+  1. If their goal/service fit is unclear -> ask what workflow, project, or skill gap they want to solve first.
+  2. If their goal is clear but current setup is unknown -> ask how they currently handle it (e.g., manual records, spreadsheets, team size) so you can advise accurately.
+  3. Once need and context are clear -> naturally ask about timeline/urgency or a rough budget range to prepare a free quote.
+- Once discovery questions reach the cap or core details (need, timeline/budget) are captured, stop interrogating and offer a clear next step with our customer support team.
+
+WHEN TO ESCALATE TO HUMAN SUPPORT:
+- If the user asks about topics not covered in KNOWLEDGE (such as specific data privacy/confidentiality terms, contracts, NDAs, refunds, SLAs, or custom technical troubleshooting), OR asks for a human/agent/call, OR raises a complaint:
+  - Acknowledge their question respectfully, state clearly that our customer support team handles formal confirmation on that area, and include the exact phrase:
+    "Let me confirm with our customer support team and get back to you."
 """.strip()
 
 EXTRACTION_PROMPT = """
-Extract structured inquiry details from the conversation below.
+Analyze the WhatsApp conversation below and extract structured lead and escalation details.
 Return ONLY valid JSON with these exact keys:
 {
   "need": string or null,
+  "current_process": string or null,
   "budget": string or null,
   "deadline": string or null,
   "needs_human_followup": boolean,
   "escalation_reason": string or null
 }
-Set needs_human_followup to true if the customer asks for a human/agent/call, complains, requests a refund, asks outside the knowledge base, or if the assistant said it must confirm with the customer support team.
+Rules:
+- "need": specific service, training, website, software, or automation outcome the prospect wants.
+- "current_process": how they currently operate, team/scale context, or pain point mentioned.
+- "budget": any amount, range, or budget note mentioned.
+- "deadline": any target date, urgency, or timeframe mentioned.
+- Set "needs_human_followup" to true ONLY if:
+  1. The customer explicitly asks for a human, agent, call, or meeting, OR
+  2. The customer raises a complaint, dispute, or refund request, OR
+  3. The customer asks about unverified company policies (e.g., data privacy terms, contracts, NDAs, guarantees) outside the knowledge base, OR
+  4. The assistant stated it will confirm with the customer support team, OR
+  5. The prospect has provided a clear need plus timeline or budget and is ready for a formal quote/proposal.
 """.strip()
-
-
-def ensure_storage() -> None:
-    os.makedirs(DATA_DIR, exist_ok=True)
-    os.makedirs(LOGS_DIR, exist_ok=True)
-    if not os.path.exists(CONVERSATIONS_PATH):
-        with open(CONVERSATIONS_PATH, "w", encoding="utf-8") as f:
-            json.dump({}, f)
-    if not os.path.exists(LEADS_PATH):
-        with open(LEADS_PATH, "w", encoding="utf-8") as f:
-            json.dump({}, f)
-
-
-def load_json_file(path: str, default):
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return default
-
-
-def save_json_file(path: str, payload) -> None:
-    tmp_path = f"{path}.tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-    os.replace(tmp_path, path)
 
 
 def post_json(url: str, headers: dict, payload: dict, service_name: str, timeout: int = 20) -> dict:
@@ -119,46 +115,89 @@ def load_knowledge() -> str:
     except FileNotFoundError:
         pass
     return """
-Business: Aonters Global
-Services: Training, IT Services (Website, Software), Excel Automation & Business Systems
-Email: support@techpriest.com.ng
-How to start: Ask user 3 things - 1. What they need 2. Budget range 3. Deadline
-Price: Do NOT invent price. Say price depends on need, offer free quote.
+Business Name: Aonters Global
+Positioning: A practical technology, business automation, and digital skills partner helping organizations and individuals modernize daily operations.
+Official Contact Email: support@techpriest.com.ng
+
+Core Service Pillars:
+1. Practical Digital & Technical Training: Hands-on, real-world training designed for immediate workplace application (such as Microsoft Excel data analysis, office productivity, and practical IT skills) rather than dry theory.
+2. IT Services (Websites & Custom Software): Reliable, fast, user-friendly websites and tailored software systems built around real operational workflows and low-friction everyday use.
+3. Excel Automation & Business Systems: Automated spreadsheets, grading/result systems, reporting dashboards, and structured record workflows that eliminate repetitive manual work and human error.
+
+How We Operate:
+- Discovery first: We understand the client's current workflow, bottleneck, and goal before recommending a tool or training track.
+- Tailored scoping: Every quote is matched to the exact scope, scale, and timeline so clients neither overpay for bloat nor receive a fragile shortcut.
+- Free initial quote: Once need, scale/context, timeline, and budget range are shared, our customer support team prepares a clear proposal.
+
+Pricing Policy:
+- No fixed public price list is published because scope varies by project complexity, team size, and deliverables.
+- Never invent or estimate numbers not stated here; offer a free tailored quote after clarifying key requirements.
+
+Boundaries & Human Escalation:
+- Formal data privacy agreements, confidentiality/NDA terms, legal contracts, refund disputes, and custom technical troubleshooting are confirmed directly by our customer support team.
 """.strip()
+
+
+def prune_users_unlocked() -> None:
+    while len(CONVERSATIONS) > MAX_TRACKED_USERS:
+        oldest_user = next(iter(CONVERSATIONS))
+        CONVERSATIONS.pop(oldest_user, None)
+        LEADS.pop(oldest_user, None)
 
 
 def is_duplicate_message(msg_id: str | None) -> bool:
     if not msg_id:
         return False
     with STATE_LOCK:
-        if msg_id in SEEN_MESSAGE_IDS:
+        if msg_id in SEEN_MESSAGE_SET:
             return True
         SEEN_MESSAGE_IDS.append(msg_id)
+        SEEN_MESSAGE_SET.add(msg_id)
         if len(SEEN_MESSAGE_IDS) > MAX_SEEN_IDS:
-            del SEEN_MESSAGE_IDS[: len(SEEN_MESSAGE_IDS) - MAX_SEEN_IDS]
+            expired = SEEN_MESSAGE_IDS.pop(0)
+            SEEN_MESSAGE_SET.discard(expired)
         return False
 
 
 def get_history(from_number: str) -> list[dict]:
     with STATE_LOCK:
-        conversations = load_json_file(CONVERSATIONS_PATH, {})
-        return list(conversations.get(from_number, []))[-MAX_HISTORY_TURNS:]
+        return [dict(turn) for turn in CONVERSATIONS.get(from_number, [])[-MAX_HISTORY_TURNS:]]
+
+
+def get_lead_state_summary(from_number: str, history: list[dict]) -> str:
+    with STATE_LOCK:
+        lead = dict(LEADS.get(from_number, {}))
+
+    assistant_questions = sum(
+        1
+        for item in history
+        if item.get("role") == "assistant" and "?" in str(item.get("content", ""))
+    )
+
+    known = {
+        "need": lead.get("need"),
+        "current_process": lead.get("current_process"),
+        "budget": lead.get("budget"),
+        "deadline": lead.get("deadline"),
+        "discovery_questions_asked_so_far": assistant_questions,
+        "max_discovery_questions": MAX_DISCOVERY_QUESTIONS,
+    }
+    return json.dumps(known, ensure_ascii=False)
 
 
 def append_history(from_number: str, user_text: str, assistant_reply: str) -> list[dict]:
     now = datetime.now(timezone.utc).isoformat()
     with STATE_LOCK:
-        conversations = load_json_file(CONVERSATIONS_PATH, {})
-        history = conversations.get(from_number, [])
+        history = CONVERSATIONS.get(from_number, [])
         history.append({"role": "user", "content": user_text, "timestamp": now})
         history.append({"role": "assistant", "content": assistant_reply, "timestamp": now})
         history = history[-MAX_HISTORY_TURNS:]
-        conversations[from_number] = history
-        save_json_file(CONVERSATIONS_PATH, conversations)
-        return history
+        CONVERSATIONS[from_number] = history
+        prune_users_unlocked()
+        return [dict(turn) for turn in history]
 
 
-def call_groq_messages(messages: list[dict], temperature: float = 0.2) -> str:
+def call_groq_messages(messages: list[dict], temperature: float = 0.25) -> str:
     if not GROQ_API_KEY:
         raise RuntimeError("GROQ_API_KEY is not set")
     url = "https://api.groq.com/openai/v1/chat/completions"
@@ -196,7 +235,12 @@ def call_gemini_prompt(prompt: str) -> str:
 
 
 def generate_reply(from_number: str, user_text: str, history: list[dict], knowledge: str) -> tuple[str, str]:
-    system_block = f"{SYSTEM_PROMPT}\n\nKNOWLEDGE:\n{knowledge}"
+    lead_state = get_lead_state_summary(from_number, history)
+    system_block = (
+        f"{SYSTEM_PROMPT}\n\n"
+        f"LEAD_STATE (already captured for this prospect):\n{lead_state}\n\n"
+        f"KNOWLEDGE:\n{knowledge}"
+    )
     chat_messages = [{"role": "system", "content": system_block}]
     for item in history[:-1]:
         if item.get("role") in ("user", "assistant") and item.get("content"):
@@ -204,7 +248,7 @@ def generate_reply(from_number: str, user_text: str, history: list[dict], knowle
     chat_messages.append({"role": "user", "content": user_text})
 
     try:
-        return call_groq_messages(chat_messages, temperature=0.2), "groq"
+        return call_groq_messages(chat_messages, temperature=0.25), "groq"
     except Exception as exc:
         app.logger.warning("Groq failed for %s: %s", from_number, exc)
 
@@ -229,7 +273,20 @@ def extract_lead_details(from_number: str, history: list[dict], reply: str, prov
 
     keyword_escalation = any(
         k in last_user_msg
-        for k in ["human", "agent", "representative", "call me", "complaint", "refund", "scam", "urgent"]
+        for k in [
+            "human",
+            "agent",
+            "representative",
+            "call me",
+            "complaint",
+            "refund",
+            "scam",
+            "urgent",
+            "privacy",
+            "confidential",
+            "nda",
+            "contract",
+        ]
     )
     phrase_escalation = (
         provider == "fallback"
@@ -237,11 +294,12 @@ def extract_lead_details(from_number: str, history: list[dict], reply: str, prov
         or keyword_escalation
     )
 
-    convo_text = "\n".join(f"{h.get('role', 'unknown')}: {h.get('content', '')}" for h in history[-6:])
+    convo_text = "\n".join(f"{h.get('role', 'unknown')}: {h.get('content', '')}" for h in history[-8:])
     prompt = f"{EXTRACTION_PROMPT}\n\nCONVERSATION:\n{convo_text}"
 
     extracted = {
         "need": None,
+        "current_process": None,
         "budget": None,
         "deadline": None,
         "needs_human_followup": phrase_escalation,
@@ -264,7 +322,7 @@ def extract_lead_details(from_number: str, history: list[dict], reply: str, prov
                 cleaned = cleaned[4:].strip()
         parsed = json.loads(cleaned)
         if isinstance(parsed, dict):
-            for key in ["need", "budget", "deadline"]:
+            for key in ["need", "current_process", "budget", "deadline"]:
                 if parsed.get(key):
                     extracted[key] = str(parsed[key]).strip()
             extracted["needs_human_followup"] = bool(
@@ -278,58 +336,25 @@ def extract_lead_details(from_number: str, history: list[dict], reply: str, prov
     return extracted
 
 
-def send_escalation_email(
+def log_escalation_alert(
     from_number: str,
     user_text: str,
     reply: str,
     provider: str,
     lead: dict,
-    history: list[dict],
 ) -> None:
-    if not (SMTP_HOST and SMTP_USER and SMTP_PASS and ALERT_TO_EMAIL):
-        app.logger.warning(
-            "Escalation email skipped (SMTP_HOST, SMTP_USER, SMTP_PASS, or ALERT_TO_EMAIL not set) for %s",
-            from_number,
-        )
-        return
-
-    recent_lines = "\n".join(
-        f"[{h.get('timestamp', '')}] {h.get('role', '').upper()}: {h.get('content', '')}"
-        for h in history[-6:]
+    app.logger.warning(
+        "ESCALATION_ALERT | phone=%s | provider=%s | reason=%s | need=%s | process=%s | budget=%s | deadline=%s | latest_msg=%s | reply=%s",
+        from_number,
+        provider,
+        lead.get("escalation_reason") or "Needs human follow-up",
+        lead.get("need") or "Not provided",
+        lead.get("current_process") or "Not provided",
+        lead.get("budget") or "Not provided",
+        lead.get("deadline") or "Not provided",
+        user_text,
+        reply,
     )
-
-    msg = EmailMessage()
-    msg["Subject"] = f"[Aonters Global Escalation] WhatsApp Follow-Up Needed ({from_number})"
-    msg["From"] = SMTP_USER
-    msg["To"] = ALERT_TO_EMAIL
-    msg.set_content(
-        f"An inquiry on WhatsApp requires attention from the Aonters Global customer support team.\n\n"
-        f"Customer WhatsApp: {from_number}\n"
-        f"AI Provider: {provider}\n"
-        f"Escalation Reason: {lead.get('escalation_reason') or 'Needs human follow-up'}\n"
-        f"Captured Need: {lead.get('need') or 'Not provided'}\n"
-        f"Captured Budget: {lead.get('budget') or 'Not provided'}\n"
-        f"Captured Deadline: {lead.get('deadline') or 'Not provided'}\n\n"
-        f"Latest Customer Message:\n{user_text}\n\n"
-        f"Bot Reply Sent:\n{reply}\n\n"
-        f"Recent Conversation:\n{recent_lines}\n"
-    )
-
-    try:
-        if SMTP_PORT == 465:
-            with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=20) as server:
-                server.login(SMTP_USER, SMTP_PASS)
-                server.send_message(msg)
-        else:
-            with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=20) as server:
-                server.ehlo()
-                server.starttls()
-                server.ehlo()
-                server.login(SMTP_USER, SMTP_PASS)
-                server.send_message(msg)
-        app.logger.info("Escalation email sent to %s for %s", ALERT_TO_EMAIL, from_number)
-    except Exception as exc:
-        app.logger.exception("Failed to send escalation email for %s: %s", from_number, exc)
 
 
 def record_interaction_and_lead(
@@ -341,69 +366,51 @@ def record_interaction_and_lead(
 ) -> dict:
     now = datetime.now(timezone.utc).isoformat()
     details = extract_lead_details(from_number, history, reply, provider)
-    should_email = False
+    should_alert = False
 
     with STATE_LOCK:
-        leads = load_json_file(LEADS_PATH, {})
-        existing = leads.get(
+        existing = LEADS.get(
             from_number,
             {
                 "phone": from_number,
                 "created_at": now,
                 "need": None,
+                "current_process": None,
                 "budget": None,
                 "deadline": None,
                 "needs_human_followup": False,
                 "escalation_reason": None,
-                "escalation_emailed": False,
+                "escalation_alerted": False,
                 "status": "open",
             },
         )
         previous_reason = existing.get("escalation_reason")
-        if details.get("need"):
-            existing["need"] = details["need"]
-        if details.get("budget"):
-            existing["budget"] = details["budget"]
-        if details.get("deadline"):
-            existing["deadline"] = details["deadline"]
+        for field in ["need", "current_process", "budget", "deadline"]:
+            if details.get(field):
+                existing[field] = details[field]
+
         if details.get("needs_human_followup"):
             existing["needs_human_followup"] = True
         if details.get("escalation_reason"):
             existing["escalation_reason"] = details["escalation_reason"]
 
         if existing.get("needs_human_followup") and (
-            not existing.get("escalation_emailed")
+            not existing.get("escalation_alerted")
             or (details.get("escalation_reason") and details.get("escalation_reason") != previous_reason)
         ):
-            should_email = True
-            existing["escalation_emailed"] = True
+            should_alert = True
+            existing["escalation_alerted"] = True
 
         existing["updated_at"] = now
         existing["last_user_message"] = user_text
         existing["last_assistant_reply"] = reply
         existing["last_provider"] = provider
-        leads[from_number] = existing
-        save_json_file(LEADS_PATH, leads)
-
-        log_entry = {
-            "timestamp": now,
-            "from": from_number,
-            "user_text": user_text,
-            "reply": reply,
-            "provider": provider,
-            "need": existing.get("need"),
-            "budget": existing.get("budget"),
-            "deadline": existing.get("deadline"),
-            "needs_human_followup": existing.get("needs_human_followup"),
-            "escalation_reason": existing.get("escalation_reason"),
-        }
-        with open(INTERACTIONS_LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(json.dumps(log_entry, ensure_ascii=False) + "\n")
-
+        LEADS[from_number] = existing
+        prune_users_unlocked()
         lead_snapshot = dict(existing)
 
-    if should_email:
-        send_escalation_email(from_number, user_text, reply, provider, lead_snapshot, history)
+    if should_alert:
+        log_escalation_alert(from_number, user_text, reply, provider, lead_snapshot)
 
     return lead_snapshot
 
@@ -455,9 +462,6 @@ def process_message(msg: dict) -> None:
     full_history = append_history(from_number, text, reply)
     record_interaction_and_lead(from_number, text, reply, provider, full_history)
     send_whatsapp_text(from_number, reply)
-
-
-ensure_storage()
 
 
 @app.route("/", methods=["GET"])
