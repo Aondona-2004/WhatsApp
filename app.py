@@ -49,22 +49,22 @@ HOW YOU PROMOTE & ENLIGHTEN:
 - Start by connecting with what the user is trying to achieve or fix, showing briefly how Aonters Global approaches that area (Training, IT Services like Websites/Software, or Excel & Business Systems).
 - Focus on business outcomes: saving manual hours, eliminating errors, building real staff capability, or launching reliable digital tools.
 - When asked about pricing when no fixed price exists in KNOWLEDGE:
-  - Never invent or guess numbers.
-  - Persuade with clarity: explain that scoping around their exact workflow prevents paying for unnecessary features or getting an under-built tool that breaks later, and offer a free tailored quote once a few basics are clear.
-  - If they hesitate on budget, gently normalize sharing a rough ballpark range so you can recommend the smartest starting option.
+    - Never invent or guess numbers.
+    - Persuade with clarity: explain that scoping around their exact workflow prevents paying for unnecessary features or getting an under-built tool that breaks later, and offer a free tailored quote once a few basics are clear.
+    - If they hesitate on budget, gently normalize sharing a rough ballpark range so you can recommend the smartest starting option.
 
 HOW YOU BUILD SMART DISCOVERY QUESTIONS:
 - Check the LEAD_STATE provided in the prompt before asking anything. Never re-ask information already captured.
 - Ask AT MOST ONE thoughtful, conversational question per message—never a robotic multi-question checklist.
 - Adapt your question to what the user just said:
-  1. If their goal/service fit is unclear -> ask what workflow, project, or skill gap they want to solve first.
-  2. If their goal is clear but current setup is unknown -> ask how they currently handle it (e.g., manual records, spreadsheets, team size) so you can advise accurately.
-  3. Once need and context are clear -> naturally ask about timeline/urgency or a rough budget range to prepare a free quote.
+    1. If their goal/service fit is unclear -> ask what workflow, project, or skill gap they want to solve first.
+    2. If their goal is clear but current setup is unknown -> ask how they currently handle it (e.g., manual records, spreadsheets, team size) so you can advise accurately.
+    3. Once need and context are clear -> naturally ask about timeline/urgency or a rough budget range to prepare a free quote.
 - Once discovery questions reach the cap or core details (need, timeline/budget) are captured, stop interrogating and offer a clear next step with our customer support team.
 
 WHEN TO ESCALATE TO HUMAN SUPPORT:
 - If the user asks about topics not covered in KNOWLEDGE (such as specific data privacy/confidentiality terms, contracts, NDAs, refunds, SLAs, or custom technical troubleshooting), OR asks for a human/agent/call, OR raises a complaint:
-  - Acknowledge their question respectfully, state clearly that our customer support team handles formal confirmation on that area, and include the exact phrase:
+    - Acknowledge their question respectfully, state clearly that our customer support team handles formal confirmation on that area, and include the exact phrase:
     "Let me confirm with our customer support team and get back to you."
 """.strip()
 
@@ -85,13 +85,12 @@ Rules:
 - "budget": any amount, range, or budget note mentioned.
 - "deadline": any target date, urgency, or timeframe mentioned.
 - Set "needs_human_followup" to true ONLY if:
-  1. The customer explicitly asks for a human, agent, call, or meeting, OR
-  2. The customer raises a complaint, dispute, or refund request, OR
-  3. The customer asks about unverified company policies (e.g., data privacy terms, contracts, NDAs, guarantees) outside the knowledge base, OR
-  4. The assistant stated it will confirm with the customer support team, OR
-  5. The prospect has provided a clear need plus timeline or budget and is ready for a formal quote/proposal.
+    1. The customer explicitly asks for a human, agent, call, or meeting, OR
+    2. The customer raises a complaint, dispute, or refund request, OR
+    3. The customer asks about unverified company policies (e.g., data privacy terms, contracts, NDAs, guarantees) outside the knowledge base, OR
+    4. The assistant stated it will confirm with the customer support team, OR
+    5. The prospect has provided a clear need plus timeline or budget and is ready for a formal quote/proposal.
 """.strip()
-
 
 def post_json(url: str, headers: dict, payload: dict, service_name: str, timeout: int = 20) -> dict:
     resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
@@ -104,7 +103,6 @@ def post_json(url: str, headers: dict, payload: dict, service_name: str, timeout
         )
         resp.raise_for_status()
     return resp.json()
-
 
 def load_knowledge() -> str:
     try:
@@ -137,13 +135,11 @@ Boundaries & Human Escalation:
 - Formal data privacy agreements, confidentiality/NDA terms, legal contracts, refund disputes, and custom technical troubleshooting are confirmed directly by our customer support team.
 """.strip()
 
-
 def prune_users_unlocked() -> None:
     while len(CONVERSATIONS) > MAX_TRACKED_USERS:
         oldest_user = next(iter(CONVERSATIONS))
         CONVERSATIONS.pop(oldest_user, None)
         LEADS.pop(oldest_user, None)
-
 
 def is_duplicate_message(msg_id: str | None) -> bool:
     if not msg_id:
@@ -158,11 +154,9 @@ def is_duplicate_message(msg_id: str | None) -> bool:
             SEEN_MESSAGE_SET.discard(expired)
         return False
 
-
 def get_history(from_number: str) -> list[dict]:
     with STATE_LOCK:
         return [dict(turn) for turn in CONVERSATIONS.get(from_number, [])[-MAX_HISTORY_TURNS:]]
-
 
 def get_lead_state_summary(from_number: str, history: list[dict]) -> str:
     with STATE_LOCK:
@@ -184,7 +178,6 @@ def get_lead_state_summary(from_number: str, history: list[dict]) -> str:
     }
     return json.dumps(known, ensure_ascii=False)
 
-
 def append_history(from_number: str, user_text: str, assistant_reply: str) -> list[dict]:
     now = datetime.now(timezone.utc).isoformat()
     with STATE_LOCK:
@@ -196,7 +189,6 @@ def append_history(from_number: str, user_text: str, assistant_reply: str) -> li
         prune_users_unlocked()
         return [dict(turn) for turn in history]
 
-
 def call_groq_messages(messages: list[dict], temperature: float = 0.25) -> str:
     if not GROQ_API_KEY:
         raise RuntimeError("GROQ_API_KEY is not set")
@@ -206,18 +198,17 @@ def call_groq_messages(messages: list[dict], temperature: float = 0.25) -> str:
         "Content-Type": "application/json",
     }
     payload = {
-        "model": "llama-3.1-8b-instant",
+        "model": "llama-3.3-70b-versatile",
         "messages": messages,
         "temperature": temperature,
     }
     data = post_json(url, headers, payload, "Groq")
     return data["choices"][0]["message"]["content"].strip()
 
-
 def call_gemini_prompt(prompt: str) -> str:
     if not GEMINI_API_KEY:
         raise RuntimeError("GEMINI_API_KEY is not set")
-    models = ["gemini-3.5-flash-lite", "gemini-4-hydrogen"]
+    models = ["gemini-1.5-flash", "gemini-2.0-flash"]
     last_error = None
     for model in models:
         url = (
@@ -232,7 +223,6 @@ def call_gemini_prompt(prompt: str) -> str:
         except Exception as exc:
             last_error = exc
     raise RuntimeError(f"All Gemini models failed: {last_error}")
-
 
 def generate_reply(from_number: str, user_text: str, history: list[dict], knowledge: str) -> tuple[str, str]:
     lead_state = get_lead_state_summary(from_number, history)
@@ -262,7 +252,6 @@ def generate_reply(from_number: str, user_text: str, history: list[dict], knowle
         app.logger.warning("Gemini failed for %s: %s", from_number, exc)
 
     return FALLBACK_REPLY, "fallback"
-
 
 def extract_lead_details(from_number: str, history: list[dict], reply: str, provider: str) -> dict:
     last_user_msg = ""
@@ -335,7 +324,6 @@ def extract_lead_details(from_number: str, history: list[dict], reply: str, prov
 
     return extracted
 
-
 def log_escalation_alert(
     from_number: str,
     user_text: str,
@@ -355,7 +343,6 @@ def log_escalation_alert(
         user_text,
         reply,
     )
-
 
 def record_interaction_and_lead(
     from_number: str,
@@ -414,7 +401,6 @@ def record_interaction_and_lead(
 
     return lead_snapshot
 
-
 def send_whatsapp_text(to_number: str, body: str) -> None:
     if not WHATSAPP_TOKEN or not PHONE_NUMBER_ID:
         app.logger.error("Missing WHATSAPP_TOKEN or PHONE_NUMBER_ID; cannot send WhatsApp reply.")
@@ -432,7 +418,6 @@ def send_whatsapp_text(to_number: str, body: str) -> None:
         "text": {"preview_url": False, "body": body},
     }
     post_json(url, headers, payload, "WhatsApp Cloud API")
-
 
 def process_message(msg: dict) -> None:
     msg_id = msg.get("id")
@@ -463,11 +448,9 @@ def process_message(msg: dict) -> None:
     record_interaction_and_lead(from_number, text, reply, provider, full_history)
     send_whatsapp_text(from_number, reply)
 
-
 @app.route("/", methods=["GET"])
 def home():
     return "Aonters Global WhatsApp Bot is running!", 200
-
 
 @app.route("/webhook", methods=["GET"])
 def verify():
@@ -477,7 +460,6 @@ def verify():
     if mode == "subscribe" and token == VERIFY_TOKEN:
         return challenge, 200
     return "Verification failed", 403
-
 
 @app.route("/webhook", methods=["POST"])
 def webhook():
@@ -492,7 +474,6 @@ def webhook():
         app.logger.exception("Error queuing WhatsApp webhook: %s", exc)
 
     return jsonify({"status": "ok"}), 200
-
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
