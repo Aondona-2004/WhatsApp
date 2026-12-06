@@ -1,6 +1,9 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
 import os
+import smtplib
+from email.message import EmailMessage
 from threading import Lock
 from flask import Flask, jsonify, request
 import requests
@@ -14,6 +17,13 @@ PHONE_NUMBER_ID = os.environ.get("PHONE_NUMBER_ID", "")
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 
+# Optional SMTP settings for escalation alerts
+ALERT_TO_EMAIL = os.environ.get("ALERT_TO_EMAIL", "support@techpriest.com.ng")
+SMTP_HOST = os.environ.get("SMTP_HOST", "")
+SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
+SMTP_USER = os.environ.get("SMTP_USER", "")
+SMTP_PASS = os.environ.get("SMTP_PASS", "")
+
 DATA_DIR = "data"
 LOGS_DIR = "logs"
 KNOWLEDGE_PATH = os.path.join("knowledge", "aonters-global-knowledge.md")
@@ -25,6 +35,7 @@ MAX_HISTORY_TURNS = 10
 MAX_SEEN_IDS = 5000
 STATE_LOCK = Lock()
 SEEN_MESSAGE_IDS = []
+WORKER_POOL = ThreadPoolExecutor(max_workers=4)
 
 FALLBACK_REPLY = (
     "Hello, welcome to Aonters Global. Thanks for reaching out. "
@@ -86,6 +97,19 @@ def save_json_file(path: str, payload) -> None:
     os.replace(tmp_path, path)
 
 
+def post_json(url: str, headers: dict, payload: dict, service_name: str, timeout: int = 20) -> dict:
+    resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+    if not resp.ok:
+        app.logger.error(
+            "%s HTTP %s error: %s",
+            service_name,
+            resp.status_code,
+            resp.text[:500],
+        )
+        resp.raise_for_status()
+    return resp.json()
+
+
 def load_knowledge() -> str:
     try:
         with open(KNOWLEDGE_PATH, "r", encoding="utf-8") as f:
@@ -97,7 +121,7 @@ def load_knowledge() -> str:
     return """
 Business: Aonters Global
 Services: Training, IT Services (Website, Software), Excel Automation & Business Systems
-Email: aontersglobal@techpriest.com.ng
+Email: support@techpriest.com.ng
 How to start: Ask user 3 things - 1. What they need 2. Budget range 3. Deadline
 Price: Do NOT invent price. Say price depends on need, offer free quote.
 """.strip()
@@ -147,9 +171,7 @@ def call_groq_messages(messages: list[dict], temperature: float = 0.2) -> str:
         "messages": messages,
         "temperature": temperature,
     }
-    r = requests.post(url, headers=headers, json=payload, timeout=20)
-    r.raise_for_status()
-    data = r.json()
+    data = post_json(url, headers, payload, "Groq")
     return data["choices"][0]["message"]["content"].strip()
 
 
@@ -166,9 +188,7 @@ def call_gemini_prompt(prompt: str) -> str:
         headers = {"Content-Type": "application/json"}
         payload = {"contents": [{"parts": [{"text": prompt}]}]}
         try:
-            r = requests.post(url, headers=headers, json=payload, timeout=20)
-            r.raise_for_status()
-            data = r.json()
+            data = post_json(url, headers, payload, f"Gemini ({model})")
             return data["candidates"][0]["content"]["parts"][0]["text"].strip()
         except Exception as exc:
             last_error = exc
@@ -201,8 +221,14 @@ def generate_reply(from_number: str, user_text: str, history: list[dict], knowle
 
 
 def extract_lead_details(from_number: str, history: list[dict], reply: str, provider: str) -> dict:
+    last_user_msg = ""
+    for item in reversed(history):
+        if item.get("role") == "user" and item.get("content"):
+            last_user_msg = str(item["content"]).lower()
+            break
+
     keyword_escalation = any(
-        k in history[-1]["content"].lower()
+        k in last_user_msg
         for k in ["human", "agent", "representative", "call me", "complaint", "refund", "scam", "urgent"]
     )
     phrase_escalation = (
@@ -211,7 +237,7 @@ def extract_lead_details(from_number: str, history: list[dict], reply: str, prov
         or keyword_escalation
     )
 
-    convo_text = "\n".join(f"{h['role']}: {h['content']}" for h in history[-6:])
+    convo_text = "\n".join(f"{h.get('role', 'unknown')}: {h.get('content', '')}" for h in history[-6:])
     prompt = f"{EXTRACTION_PROMPT}\n\nCONVERSATION:\n{convo_text}"
 
     extracted = {
@@ -232,8 +258,9 @@ def extract_lead_details(from_number: str, history: list[dict], reply: str, prov
         )
         cleaned = raw.strip()
         if cleaned.startswith("```"):
-            cleaned = cleaned.strip("`")
-            if cleaned.startswith("json"):
+            lines = [line for line in cleaned.splitlines() if not line.strip().startswith("```")]
+            cleaned = "\n".join(lines).strip()
+            if cleaned.lower().startswith("json"):
                 cleaned = cleaned[4:].strip()
         parsed = json.loads(cleaned)
         if isinstance(parsed, dict):
@@ -251,6 +278,60 @@ def extract_lead_details(from_number: str, history: list[dict], reply: str, prov
     return extracted
 
 
+def send_escalation_email(
+    from_number: str,
+    user_text: str,
+    reply: str,
+    provider: str,
+    lead: dict,
+    history: list[dict],
+) -> None:
+    if not (SMTP_HOST and SMTP_USER and SMTP_PASS and ALERT_TO_EMAIL):
+        app.logger.warning(
+            "Escalation email skipped (SMTP_HOST, SMTP_USER, SMTP_PASS, or ALERT_TO_EMAIL not set) for %s",
+            from_number,
+        )
+        return
+
+    recent_lines = "\n".join(
+        f"[{h.get('timestamp', '')}] {h.get('role', '').upper()}: {h.get('content', '')}"
+        for h in history[-6:]
+    )
+
+    msg = EmailMessage()
+    msg["Subject"] = f"[Aonters Global Escalation] WhatsApp Follow-Up Needed ({from_number})"
+    msg["From"] = SMTP_USER
+    msg["To"] = ALERT_TO_EMAIL
+    msg.set_content(
+        f"An inquiry on WhatsApp requires attention from the Aonters Global customer support team.\n\n"
+        f"Customer WhatsApp: {from_number}\n"
+        f"AI Provider: {provider}\n"
+        f"Escalation Reason: {lead.get('escalation_reason') or 'Needs human follow-up'}\n"
+        f"Captured Need: {lead.get('need') or 'Not provided'}\n"
+        f"Captured Budget: {lead.get('budget') or 'Not provided'}\n"
+        f"Captured Deadline: {lead.get('deadline') or 'Not provided'}\n\n"
+        f"Latest Customer Message:\n{user_text}\n\n"
+        f"Bot Reply Sent:\n{reply}\n\n"
+        f"Recent Conversation:\n{recent_lines}\n"
+    )
+
+    try:
+        if SMTP_PORT == 465:
+            with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=20) as server:
+                server.login(SMTP_USER, SMTP_PASS)
+                server.send_message(msg)
+        else:
+            with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=20) as server:
+                server.ehlo()
+                server.starttls()
+                server.ehlo()
+                server.login(SMTP_USER, SMTP_PASS)
+                server.send_message(msg)
+        app.logger.info("Escalation email sent to %s for %s", ALERT_TO_EMAIL, from_number)
+    except Exception as exc:
+        app.logger.exception("Failed to send escalation email for %s: %s", from_number, exc)
+
+
 def record_interaction_and_lead(
     from_number: str,
     user_text: str,
@@ -260,6 +341,7 @@ def record_interaction_and_lead(
 ) -> dict:
     now = datetime.now(timezone.utc).isoformat()
     details = extract_lead_details(from_number, history, reply, provider)
+    should_email = False
 
     with STATE_LOCK:
         leads = load_json_file(LEADS_PATH, {})
@@ -273,9 +355,11 @@ def record_interaction_and_lead(
                 "deadline": None,
                 "needs_human_followup": False,
                 "escalation_reason": None,
+                "escalation_emailed": False,
                 "status": "open",
             },
         )
+        previous_reason = existing.get("escalation_reason")
         if details.get("need"):
             existing["need"] = details["need"]
         if details.get("budget"):
@@ -286,6 +370,13 @@ def record_interaction_and_lead(
             existing["needs_human_followup"] = True
         if details.get("escalation_reason"):
             existing["escalation_reason"] = details["escalation_reason"]
+
+        if existing.get("needs_human_followup") and (
+            not existing.get("escalation_emailed")
+            or (details.get("escalation_reason") and details.get("escalation_reason") != previous_reason)
+        ):
+            should_email = True
+            existing["escalation_emailed"] = True
 
         existing["updated_at"] = now
         existing["last_user_message"] = user_text
@@ -309,14 +400,19 @@ def record_interaction_and_lead(
         with open(INTERACTIONS_LOG_PATH, "a", encoding="utf-8") as f:
             f.write(json.dumps(log_entry, ensure_ascii=False) + "\n")
 
-    return existing
+        lead_snapshot = dict(existing)
+
+    if should_email:
+        send_escalation_email(from_number, user_text, reply, provider, lead_snapshot, history)
+
+    return lead_snapshot
 
 
 def send_whatsapp_text(to_number: str, body: str) -> None:
     if not WHATSAPP_TOKEN or not PHONE_NUMBER_ID:
         app.logger.error("Missing WHATSAPP_TOKEN or PHONE_NUMBER_ID; cannot send WhatsApp reply.")
         return
-    url = f"[https://graph.facebook.com/v21.0/](https://graph.facebook.com/v21.0/){PHONE_NUMBER_ID}/messages"
+    url = f"https://graph.facebook.com/v21.0/{PHONE_NUMBER_ID}/messages"
     headers = {
         "Authorization": f"Bearer {WHATSAPP_TOKEN}",
         "Content-Type": "application/json",
@@ -328,8 +424,37 @@ def send_whatsapp_text(to_number: str, body: str) -> None:
         "type": "text",
         "text": {"preview_url": False, "body": body},
     }
-    r = requests.post(url, headers=headers, json=payload, timeout=20)
-    r.raise_for_status()
+    post_json(url, headers, payload, "WhatsApp Cloud API")
+
+
+def process_message(msg: dict) -> None:
+    msg_id = msg.get("id")
+    if is_duplicate_message(msg_id):
+        return
+
+    from_number = msg.get("from")
+    if not from_number:
+        return
+
+    if msg.get("type") != "text":
+        send_whatsapp_text(
+            from_number,
+            "Please send your message as text so Aonters Global Assistant can help you quickly.",
+        )
+        return
+
+    text = (msg.get("text") or {}).get("body", "").strip()
+    if not text:
+        return
+
+    knowledge = load_knowledge()
+    prior_history = get_history(from_number)
+    provisional_history = prior_history + [{"role": "user", "content": text}]
+
+    reply, provider = generate_reply(from_number, text, provisional_history, knowledge)
+    full_history = append_history(from_number, text, reply)
+    record_interaction_and_lead(from_number, text, reply, provider, full_history)
+    send_whatsapp_text(from_number, reply)
 
 
 ensure_storage()
@@ -358,35 +483,9 @@ def webhook():
             for change in entry.get("changes", []):
                 value = change.get("value", {})
                 for msg in value.get("messages", []):
-                    msg_id = msg.get("id")
-                    if is_duplicate_message(msg_id):
-                        continue
-
-                    from_number = msg.get("from")
-                    if not from_number:
-                        continue
-
-                    if msg.get("type") != "text":
-                        send_whatsapp_text(
-                            from_number,
-                            "Please send your message as text so Aonters Global Assistant can help you quickly.",
-                        )
-                        continue
-
-                    text = (msg.get("text") or {}).get("body", "").strip()
-                    if not text:
-                        continue
-
-                    knowledge = load_knowledge()
-                    prior_history = get_history(from_number)
-                    provisional_history = prior_history + [{"role": "user", "content": text}]
-
-                    reply, provider = generate_reply(from_number, text, provisional_history, knowledge)
-                    full_history = append_history(from_number, text, reply)
-                    record_interaction_and_lead(from_number, text, reply, provider, full_history)
-                    send_whatsapp_text(from_number, reply)
+                    WORKER_POOL.submit(process_message, msg)
     except Exception as exc:
-        app.logger.exception("Error processing WhatsApp webhook: %s", exc)
+        app.logger.exception("Error queuing WhatsApp webhook: %s", exc)
 
     return jsonify({"status": "ok"}), 200
 
