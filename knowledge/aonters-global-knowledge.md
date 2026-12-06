@@ -84,4 +84,4 @@ A: Yes. Aonters Global builds custom Excel automation systems, grading/result sy
 A: Delivery time depends on project complexity. Share your target deadline and requirements, and our customer support team will confirm a realistic schedule.
 
 **Q: How can I contact Aonters Global outside WhatsApp?**
-A: You can email our customer support team at `aontersglobal@techpriest.com.ng`.
+A: You can email our customer support team at `support@techpriest.com.ng`.
