@@ -1,19 +1,31 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from email.message import EmailMessage
+import hmac
+import hashlib
 import json
 import os
+import smtplib
 from threading import Lock
 from flask import Flask, jsonify, request
 import requests
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 1 * 1024 * 1024
 
 # Render environment variables
-VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "whatsapp123")
+VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "").strip()
+META_APP_SECRET = os.environ.get("META_APP_SECRET", "").strip()
+ADMIN_API_TOKEN = os.environ.get("ADMIN_API_TOKEN", "").strip()
 WHATSAPP_TOKEN = os.environ.get("WHATSAPP_TOKEN", "")
 PHONE_NUMBER_ID = os.environ.get("PHONE_NUMBER_ID", "")
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+
+# Optional email alert settings
+ALERT_TO_EMAIL = os.environ.get("ALERT_TO_EMAIL", "support@techpriest.com.ng").strip()
+EMAIL_USER = os.environ.get("EMAIL_USER", "").strip()
+EMAIL_PASS = os.environ.get("EMAIL_PASS", "").strip()
 
 KNOWLEDGE_PATH = os.path.join("knowledge", "aonters-global-knowledge.md")
 
@@ -23,6 +35,7 @@ MAX_TRACKED_USERS = 1000
 MAX_DISCOVERY_QUESTIONS = 4
 
 STATE_LOCK = Lock()
+USER_LOCKS: dict[str, Lock] = {}
 SEEN_MESSAGE_IDS: list[str] = []
 SEEN_MESSAGE_SET: set[str] = set()
 CONVERSATIONS: dict[str, list[dict]] = {}
@@ -49,22 +62,22 @@ HOW YOU PROMOTE & ENLIGHTEN:
 - Start by connecting with what the user is trying to achieve or fix, showing briefly how Aonters Global approaches that area (Training, IT Services like Websites/Software, or Excel & Business Systems).
 - Focus on business outcomes: saving manual hours, eliminating errors, building real staff capability, or launching reliable digital tools.
 - When asked about pricing when no fixed price exists in KNOWLEDGE:
-    - Never invent or guess numbers.
-    - Persuade with clarity: explain that scoping around their exact workflow prevents paying for unnecessary features or getting an under-built tool that breaks later, and offer a free tailored quote once a few basics are clear.
-    - If they hesitate on budget, gently normalize sharing a rough ballpark range so you can recommend the smartest starting option.
+  - Never invent or guess numbers.
+  - Persuade with clarity: explain that scoping around their exact workflow prevents paying for unnecessary features or getting an under-built tool that breaks later, and offer a free tailored quote once a few basics are clear.
+  - If they hesitate on budget, gently normalize sharing a rough ballpark range so you can recommend the smartest starting option.
 
 HOW YOU BUILD SMART DISCOVERY QUESTIONS:
 - Check the LEAD_STATE provided in the prompt before asking anything. Never re-ask information already captured.
 - Ask AT MOST ONE thoughtful, conversational question per message—never a robotic multi-question checklist.
 - Adapt your question to what the user just said:
-    1. If their goal/service fit is unclear -> ask what workflow, project, or skill gap they want to solve first.
-    2. If their goal is clear but current setup is unknown -> ask how they currently handle it (e.g., manual records, spreadsheets, team size) so you can advise accurately.
-    3. Once need and context are clear -> naturally ask about timeline/urgency or a rough budget range to prepare a free quote.
+  1. If their goal/service fit is unclear -> ask what workflow, project, or skill gap they want to solve first.
+  2. If their goal is clear but current setup is unknown -> ask how they currently handle it (e.g., manual records, spreadsheets, team size) so you can advise accurately.
+  3. Once need and context are clear -> naturally ask about timeline/urgency or a rough budget range to prepare a free quote.
 - Once discovery questions reach the cap or core details (need, timeline/budget) are captured, stop interrogating and offer a clear next step with our customer support team.
 
 WHEN TO ESCALATE TO HUMAN SUPPORT:
 - If the user asks about topics not covered in KNOWLEDGE (such as specific data privacy/confidentiality terms, contracts, NDAs, refunds, SLAs, or custom technical troubleshooting), OR asks for a human/agent/call, OR raises a complaint:
-    - Acknowledge their question respectfully, state clearly that our customer support team handles formal confirmation on that area, and include the exact phrase:
+  - Acknowledge their question respectfully, state clearly that our customer support team handles formal confirmation on that area, and include the exact phrase:
     "Let me confirm with our customer support team and get back to you."
 """.strip()
 
@@ -85,12 +98,13 @@ Rules:
 - "budget": any amount, range, or budget note mentioned.
 - "deadline": any target date, urgency, or timeframe mentioned.
 - Set "needs_human_followup" to true ONLY if:
-    1. The customer explicitly asks for a human, agent, call, or meeting, OR
-    2. The customer raises a complaint, dispute, or refund request, OR
-    3. The customer asks about unverified company policies (e.g., data privacy terms, contracts, NDAs, guarantees) outside the knowledge base, OR
-    4. The assistant stated it will confirm with the customer support team, OR
-    5. The prospect has provided a clear need plus timeline or budget and is ready for a formal quote/proposal.
+  1. The customer explicitly asks for a human, agent, call, or meeting, OR
+  2. The customer raises a complaint, dispute, or refund request, OR
+  3. The customer asks about unverified company policies (e.g., data privacy terms, contracts, NDAs, guarantees) outside the knowledge base, OR
+  4. The assistant stated it will confirm with the customer support team, OR
+  5. The prospect has provided a clear need plus timeline or budget and is ready for a formal quote/proposal.
 """.strip()
+
 
 def post_json(url: str, headers: dict, payload: dict, service_name: str, timeout: int = 20) -> dict:
     resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
@@ -103,6 +117,7 @@ def post_json(url: str, headers: dict, payload: dict, service_name: str, timeout
         )
         resp.raise_for_status()
     return resp.json()
+
 
 def load_knowledge() -> str:
     try:
@@ -135,11 +150,13 @@ Boundaries & Human Escalation:
 - Formal data privacy agreements, confidentiality/NDA terms, legal contracts, refund disputes, and custom technical troubleshooting are confirmed directly by our customer support team.
 """.strip()
 
+
 def prune_users_unlocked() -> None:
     while len(CONVERSATIONS) > MAX_TRACKED_USERS:
         oldest_user = next(iter(CONVERSATIONS))
         CONVERSATIONS.pop(oldest_user, None)
         LEADS.pop(oldest_user, None)
+
 
 def is_duplicate_message(msg_id: str | None) -> bool:
     if not msg_id:
@@ -154,9 +171,11 @@ def is_duplicate_message(msg_id: str | None) -> bool:
             SEEN_MESSAGE_SET.discard(expired)
         return False
 
+
 def get_history(from_number: str) -> list[dict]:
     with STATE_LOCK:
         return [dict(turn) for turn in CONVERSATIONS.get(from_number, [])[-MAX_HISTORY_TURNS:]]
+
 
 def get_lead_state_summary(from_number: str, history: list[dict]) -> str:
     with STATE_LOCK:
@@ -178,6 +197,7 @@ def get_lead_state_summary(from_number: str, history: list[dict]) -> str:
     }
     return json.dumps(known, ensure_ascii=False)
 
+
 def append_history(from_number: str, user_text: str, assistant_reply: str) -> list[dict]:
     now = datetime.now(timezone.utc).isoformat()
     with STATE_LOCK:
@@ -189,6 +209,7 @@ def append_history(from_number: str, user_text: str, assistant_reply: str) -> li
         prune_users_unlocked()
         return [dict(turn) for turn in history]
 
+
 def call_groq_messages(messages: list[dict], temperature: float = 0.25) -> str:
     if not GROQ_API_KEY:
         raise RuntimeError("GROQ_API_KEY is not set")
@@ -198,17 +219,19 @@ def call_groq_messages(messages: list[dict], temperature: float = 0.25) -> str:
         "Content-Type": "application/json",
     }
     payload = {
-        "model": "llama-3.3-70b-versatile",
+        "model": os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b"),
         "messages": messages,
         "temperature": temperature,
     }
     data = post_json(url, headers, payload, "Groq")
     return data["choices"][0]["message"]["content"].strip()
 
+
 def call_gemini_prompt(prompt: str) -> str:
     if not GEMINI_API_KEY:
         raise RuntimeError("GEMINI_API_KEY is not set")
-    models = ["gemini-1.5-flash", "gemini-2.0-flash"]
+    models = [os.environ.get("GEMINI_MODEL", "gemini-4-hydrogen"), "gemini-3.5-flash-lite"]
+    models = list(dict.fromkeys(models))
     last_error = None
     for model in models:
         url = (
@@ -223,6 +246,7 @@ def call_gemini_prompt(prompt: str) -> str:
         except Exception as exc:
             last_error = exc
     raise RuntimeError(f"All Gemini models failed: {last_error}")
+
 
 def generate_reply(from_number: str, user_text: str, history: list[dict], knowledge: str) -> tuple[str, str]:
     lead_state = get_lead_state_summary(from_number, history)
@@ -253,6 +277,7 @@ def generate_reply(from_number: str, user_text: str, history: list[dict], knowle
 
     return FALLBACK_REPLY, "fallback"
 
+
 def extract_lead_details(from_number: str, history: list[dict], reply: str, provider: str) -> dict:
     last_user_msg = ""
     for item in reversed(history):
@@ -278,8 +303,7 @@ def extract_lead_details(from_number: str, history: list[dict], reply: str, prov
         ]
     )
     phrase_escalation = (
-        provider == "fallback"
-        or "confirm with our customer support team" in reply.lower()
+        "confirm with our customer support team" in reply.lower()
         or keyword_escalation
     )
 
@@ -296,13 +320,15 @@ def extract_lead_details(from_number: str, history: list[dict], reply: str, prov
     }
 
     try:
-        raw = call_groq_messages(
-            [
-                {"role": "system", "content": "Return strict JSON only. No markdown fences."},
-                {"role": "user", "content": prompt},
-            ],
-            temperature=0.0,
-        )
+        extraction_messages = [
+            {"role": "system", "content": "Return strict JSON only. No markdown fences."},
+            {"role": "user", "content": prompt},
+        ]
+        try:
+            raw = call_groq_messages(extraction_messages, temperature=0.0)
+        except Exception as groq_exc:
+            app.logger.warning("Groq lead extraction failed for %s: %s", from_number, groq_exc)
+            raw = call_gemini_prompt("Return strict JSON only. No markdown fences.\n\n" + prompt)
         cleaned = raw.strip()
         if cleaned.startswith("```"):
             lines = [line for line in cleaned.splitlines() if not line.strip().startswith("```")]
@@ -324,12 +350,34 @@ def extract_lead_details(from_number: str, history: list[dict], reply: str, prov
 
     return extracted
 
-def log_escalation_alert(
+
+def send_email(to: str, subject: str, body: str) -> bool:
+    if not EMAIL_USER or not EMAIL_PASS:
+        app.logger.info("Email skipped (EMAIL_USER or EMAIL_PASS not set) for recipient %s", to)
+        return False
+    if not to:
+        app.logger.warning("Email skipped (recipient address is empty)")
+        return False
+
+    msg = EmailMessage()
+    msg["From"] = EMAIL_USER
+    msg["To"] = to
+    msg["Subject"] = subject
+    msg.set_content(body)
+
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as server:
+        server.login(EMAIL_USER, EMAIL_PASS)
+        server.send_message(msg)
+    return True
+
+
+def notify_escalation(
     from_number: str,
     user_text: str,
     reply: str,
     provider: str,
     lead: dict,
+    history: list[dict],
 ) -> None:
     app.logger.warning(
         "ESCALATION_ALERT | phone=%s | provider=%s | reason=%s | need=%s | process=%s | budget=%s | deadline=%s | latest_msg=%s | reply=%s",
@@ -343,6 +391,32 @@ def log_escalation_alert(
         user_text,
         reply,
     )
+
+    recent_lines = "\n".join(
+        f"[{h.get('timestamp', '')}] {h.get('role', '').upper()}: {h.get('content', '')}"
+        for h in history[-8:]
+    )
+    subject = f"[Aonters Global Escalation] WhatsApp Follow-Up Needed ({from_number})"
+    body = (
+        "A WhatsApp conversation requires follow-up from the Aonters Global customer support team.\n\n"
+        f"Customer WhatsApp: {from_number}\n"
+        f"AI Provider: {provider}\n"
+        f"Escalation Reason: {lead.get('escalation_reason') or 'Needs human follow-up'}\n"
+        f"Need: {lead.get('need') or 'Not provided'}\n"
+        f"Current Process: {lead.get('current_process') or 'Not provided'}\n"
+        f"Budget: {lead.get('budget') or 'Not provided'}\n"
+        f"Deadline: {lead.get('deadline') or 'Not provided'}\n\n"
+        f"Latest Customer Message:\n{user_text}\n\n"
+        f"Bot Reply Sent:\n{reply}\n\n"
+        f"Recent Conversation:\n{recent_lines}\n"
+    )
+
+    try:
+        if send_email(ALERT_TO_EMAIL, subject, body):
+            app.logger.info("Escalation email sent to %s for %s", ALERT_TO_EMAIL, from_number)
+    except Exception as exc:
+        app.logger.exception("Failed to send escalation email for %s: %s", from_number, exc)
+
 
 def record_interaction_and_lead(
     from_number: str,
@@ -397,14 +471,15 @@ def record_interaction_and_lead(
         lead_snapshot = dict(existing)
 
     if should_alert:
-        log_escalation_alert(from_number, user_text, reply, provider, lead_snapshot)
+        notify_escalation(from_number, user_text, reply, provider, lead_snapshot, history)
 
     return lead_snapshot
 
-def send_whatsapp_text(to_number: str, body: str) -> None:
+
+def send_whatsapp_text(to_number: str, body: str) -> bool:
     if not WHATSAPP_TOKEN or not PHONE_NUMBER_ID:
         app.logger.error("Missing WHATSAPP_TOKEN or PHONE_NUMBER_ID; cannot send WhatsApp reply.")
-        return
+        return False
     url = f"https://graph.facebook.com/v21.0/{PHONE_NUMBER_ID}/messages"
     headers = {
         "Authorization": f"Bearer {WHATSAPP_TOKEN}",
@@ -418,8 +493,35 @@ def send_whatsapp_text(to_number: str, body: str) -> None:
         "text": {"preview_url": False, "body": body},
     }
     post_json(url, headers, payload, "WhatsApp Cloud API")
+    return True
+
+
+def broadcast_update_task(phones: list[str], message: str) -> None:
+    sent = 0
+    failed = 0
+    for phone in phones:
+        try:
+            if send_whatsapp_text(phone, message):
+                sent += 1
+            else:
+                failed += 1
+        except Exception as exc:
+            failed += 1
+            app.logger.warning("Broadcast failed for recipient ending %s: %s", phone[-4:], exc)
+    app.logger.info("Broadcast API submissions: %s successful, %s failed", sent, failed)
+
 
 def process_message(msg: dict) -> None:
+    sender = msg.get("from")
+    if not sender:
+        return
+    with STATE_LOCK:
+        sender_lock = USER_LOCKS.setdefault(sender, Lock())
+    with sender_lock:
+        _process_message(msg)
+
+
+def _process_message(msg: dict) -> None:
     msg_id = msg.get("id")
     if is_duplicate_message(msg_id):
         return
@@ -448,22 +550,43 @@ def process_message(msg: dict) -> None:
     record_interaction_and_lead(from_number, text, reply, provider, full_history)
     send_whatsapp_text(from_number, reply)
 
+
 @app.route("/", methods=["GET"])
 def home():
     return "Aonters Global WhatsApp Bot is running!", 200
+
 
 @app.route("/webhook", methods=["GET"])
 def verify():
     mode = request.args.get("hub.mode")
     token = request.args.get("hub.verify_token")
     challenge = request.args.get("hub.challenge")
-    if mode == "subscribe" and token == VERIFY_TOKEN:
-        return challenge, 200
+    if VERIFY_TOKEN and mode == "subscribe" and token and hmac.compare_digest(token, VERIFY_TOKEN):
+        return challenge or "", 200
     return "Verification failed", 403
+
+
+def valid_meta_signature(raw_body: bytes, signature_header: str) -> bool:
+    if not META_APP_SECRET or not signature_header:
+        return False
+    expected = "sha256=" + hmac.new(
+        META_APP_SECRET.encode("utf-8"), raw_body, hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(signature_header, expected)
+
 
 @app.route("/webhook", methods=["POST"])
 def webhook():
-    data = request.get_json(silent=True) or {}
+    if not valid_meta_signature(
+        request.get_data(),
+        request.headers.get("X-Hub-Signature-256", ""),
+    ):
+        app.logger.warning("Rejected webhook with missing/invalid Meta signature.")
+        return jsonify({"error": "Invalid webhook signature"}), 401
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid JSON payload"}), 400
     try:
         for entry in data.get("entry", []):
             for change in entry.get("changes", []):
@@ -475,5 +598,40 @@ def webhook():
 
     return jsonify({"status": "ok"}), 200
 
+
+@app.route("/send-update", methods=["POST"])
+def send_update():
+    auth_header = request.headers.get("Authorization", "")
+    expected_auth = f"Bearer {ADMIN_API_TOKEN}"
+    if not ADMIN_API_TOKEN or not hmac.compare_digest(auth_header, expected_auth):
+        return jsonify({"error": "Unauthorized"}), 401
+
+    data = request.get_json(silent=True) or {}
+    message = str(data.get("message") or "").strip()
+    if not message:
+        return jsonify({"error": "Message is required"}), 400
+
+    phones = data.get("phones")
+    if not isinstance(phones, list) or not phones:
+        return jsonify({"error": "Provide a non-empty 'phones' array of opted-in recipients."}), 400
+
+    normalized_phones = []
+    for value in phones:
+        phone = str(value).strip()
+        if not phone.isdigit() or not (8 <= len(phone) <= 15):
+            return jsonify({"error": "Each phone must contain 8 to 15 digits."}), 400
+        if phone not in normalized_phones:
+            normalized_phones.append(phone)
+
+    WORKER_POOL.submit(broadcast_update_task, normalized_phones, message)
+    return jsonify({"status": "queued", "recipient_count": len(normalized_phones)}), 202
+
+
 if __name__ == "__main__":
+    if not VERIFY_TOKEN:
+        app.logger.warning("VERIFY_TOKEN is not configured; webhook verification will fail.")
+    if not META_APP_SECRET:
+        app.logger.warning("META_APP_SECRET is not configured; signed webhook requests will be rejected.")
+    if not ADMIN_API_TOKEN:
+        app.logger.warning("ADMIN_API_TOKEN is not configured; /send-update is disabled.")
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
